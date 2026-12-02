@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+#
+# mcpctl - MCP Endpoint Server 服务管理脚本
+#
+# 用法: ./scripts/mcpctl <command> [options]
+# 详见: ./scripts/mcpctl help
+
+set -euo pipefail
+
+SERVICE_NAME="${MCP_SERVICE_NAME:-mcp-endpoint-server}"
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+PROJECT_DIR="$(cd "$(dirname "$SELF")/.." && pwd)"
+PYTHON="${PROJECT_DIR}/.venv/bin/python"
+CONFIG_FILE="${PROJECT_DIR}/data/.mcp-endpoint-server.cfg"
+DEFAULT_LOG="${PROJECT_DIR}/logs/mcp_server.log"
+UNIT_FILE="${MCP_UNIT_FILE:-/etc/systemd/system/${SERVICE_NAME}.service}"
+
+die() { echo "错误: $*" >&2; exit 1; }
+info() { echo "==> $*"; }
+
+as_root() {
+    if (( EUID == 0 )); then
+        "$@"
+    else
+        command -v sudo >/dev/null 2>&1 || die "需要 root 权限，且未找到 sudo"
+        sudo "$@"
+    fi
+}
+
+cfg_get() { # section key [default]
+    local section="$1" key="$2" default="${3:-}"
+    local value=""
+    if [[ -f "$CONFIG_FILE" ]]; then
+        value="$(awk -v want_section="$section" -v want_key="$key" '
+            /^[[:space:]]*\[/ {
+                section = $0
+                gsub(/[][[:space:]]/, "", section)
+                next
+            }
+            section == want_section {
+                line = $0
+                sub(/#.*/, "", line)
+                eq = index(line, "=")
+                if (!eq) next
+                k = substr(line, 1, eq - 1)
+                v = substr(line, eq + 1)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+                if (k == want_key) { print v; exit }
+            }
+        ' "$CONFIG_FILE")"
+    fi
+    printf '%s' "${value:-$default}"
+}
+
+unit_loaded() {
+    [[ "$(systemctl show -p LoadState --value "$SERVICE_NAME" 2>/dev/null || true)" == "loaded" ]]
+}
+
+redact() {
+    sed -u -E 's/(token=)[^ &]+/\1***/g'
+}
+
+wait_active() {
+    local i
+    for i in {1..20}; do
+        systemctl is-active --quiet "$SERVICE_NAME" && return 0
+        sleep 0.5
+    done
+    return 1
+}
+
+require_unit() {
+    unit_loaded || die "服务单元 ${SERVICE_NAME}.service 不存在，请先执行: $SELF install"
+}
+
+cmd_start() {
+    require_unit
+    if systemctl is-active --quiet "$SERVICE_NAME"; then
+        info "服务已在运行: ${SERVICE_NAME}"
+        return 0
+    fi
+    as_root systemctl start "$SERVICE_NAME"
+    if wait_active; then
+        info "服务已启动: ${SERVICE_NAME} (PID $(systemctl show -p MainPID --value "$SERVICE_NAME"))"
+    else
+        die "服务启动失败，查看日志: $SELF logs -n 100"
+    fi
+}
+
+cmd_stop() {
+    require_unit
+    if ! systemctl is-active --quiet "$SERVICE_NAME"; then
+        info "服务未运行: ${SERVICE_NAME}"
+        return 0
+    fi
+    as_root systemctl stop "$SERVICE_NAME"
+    info "服务已停止: ${SERVICE_NAME}"
+}
+
+cmd_restart() {
+    require_unit
+    as_root systemctl restart "$SERVICE_NAME"
+    if wait_active; then
+        info "服务已重启: ${SERVICE_NAME} (PID $(systemctl show -p MainPID --value "$SERVICE_NAME"))"
+    else
+        die "服务重启失败，查看日志: $SELF logs -n 100"
+    fi
+}
+
+cmd_status() {
+    if ! unit_loaded; then
+        info "服务单元 ${SERVICE_NAME}.service 未安装"
+        return 1
+    fi
+    systemctl status "$SERVICE_NAME" --no-pager -l -n 10 2>&1 | redact || true
+    echo
+    printf 'active=%s enabled=%s unit=%s\n' \
+        "$(systemctl is-active "$SERVICE_NAME" 2>/dev/null || true)" \
+        "$(systemctl is-enabled "$SERVICE_NAME" 2>/dev/null || true)" \
+        "$UNIT_FILE"
+}
+
+cmd_logs() {
+    local follow=0 lines=200 file=0
+    while (( $# )); do
+        case "$1" in
+            -f|--follow) follow=1 ;;
+            -n|--lines)
+                shift
+                [[ $# -gt 0 && "$1" =~ ^[0-9]+$ ]] || die "-n 需要一个数字"
+                lines="$1"
+                ;;
+            --file) file=1 ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "logs 未知参数: $1" ;;
+        esac
+        shift
+    done
+
+    if (( ! file )) && unit_loaded; then
+        local args=(-u "$SERVICE_NAME" -n "$lines" --no-pager -o cat)
+        (( follow )) && args+=(-f)
+        journalctl "${args[@]}" | redact
+    else
+        [[ -f "$DEFAULT_LOG" ]] || die "日志文件不存在: $DEFAULT_LOG"
+        if (( follow )); then
+            tail -n "$lines" -F "$DEFAULT_LOG" | redact
+        else
+            tail -n "$lines" "$DEFAULT_LOG" | redact
+        fi
+    fi
+}
+
+cmd_health() {
+    local host port key
+    host="$(cfg_get server host 127.0.0.1)"
+    port="$(cfg_get server port 8004)"
+    key="$(cfg_get server key)"
+    [[ "$host" == "0.0.0.0" || "$host" == "::" ]] && host="127.0.0.1"
+    [[ -n "$key" ]] || die "配置中缺少 server.key: $CONFIG_FILE"
+    command -v curl >/dev/null 2>&1 || die "未找到 curl"
+
+    info "健康检查: http://${host}:${port}/mcp_endpoint/health"
+    curl -fsS --max-time 5 \
+        "http://${host}:${port}/mcp_endpoint/health?key=${key}" || die "健康检查失败"
+    echo
+}
+
+cmd_run() {
+    [[ -x "$PYTHON" ]] || die "未找到虚拟环境: $PYTHON"
+    if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+        die "systemd 服务正在运行，先执行: $SELF stop"
+    fi
+    info "前台运行: $PYTHON main.py (Ctrl-C 退出)"
+    cd "$PROJECT_DIR"
+    exec "$PYTHON" main.py
+}
+
+cmd_install() {
+    [[ -x "$PYTHON" ]] || die "未找到虚拟环境: $PYTHON （先创建 .venv 并安装 requirements.txt）"
+
+    local run_user="${SUDO_USER:-$(id -un)}"
+    if [[ "$run_user" == "root" && -z "${SUDO_USER:-}" ]]; then
+        run_user="$(stat -c %U "$PROJECT_DIR")"
+    fi
+    local tmp
+    tmp="$(mktemp)"
+    trap 'rm -f "${tmp:-}"' RETURN
+
+    cat >"$tmp" <<EOF
+[Unit]
+Description=MCP Endpoint Server (xiaozhi)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${run_user}
+WorkingDirectory=${PROJECT_DIR}
+Environment=PYTHONUNBUFFERED=1
+Environment=TZ=Asia/Shanghai
+ExecStart=${PYTHON} main.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    as_root install -m 0644 "$tmp" "$UNIT_FILE"
+    as_root systemctl daemon-reload
+    as_root systemctl enable --now "$SERVICE_NAME"
+    wait_active || die "服务安装后未能启动，查看日志: $SELF logs -n 100"
+    rm -f "$tmp"
+    trap - RETURN
+    info "已安装并启动: ${SERVICE_NAME} (user=${run_user})"
+}
+
+cmd_uninstall() {
+    unit_loaded || { info "服务单元未安装，无需卸载"; return 0; }
+    read -r -p "确认停止并删除 ${SERVICE_NAME}.service? [y/N] " answer
+    [[ "$answer" == "y" || "$answer" == "Y" ]] || { info "已取消"; return 0; }
+
+    as_root systemctl disable --now "$SERVICE_NAME" || true
+    as_root rm -f "$UNIT_FILE"
+    as_root systemctl daemon-reload
+    info "已卸载: ${SERVICE_NAME}"
+}
+
+usage() {
+    cat <<EOF
+用法: $SELF <command> [options]
+
+MCP Endpoint Server 服务管理（systemd 单元: ${SERVICE_NAME}.service）
+
+命令:
+  start                 启动服务（已在运行则跳过）
+  stop                  停止服务
+  restart               重启服务
+  status                查看运行状态、开机自启与 unit 路径
+  health                调用本地 /mcp_endpoint/health 做健康检查
+  logs [options]        查看日志
+      -n, --lines N     显示最近 N 行（默认 200）
+      -f, --follow      持续输出
+      --file            直接读 logs/mcp_server.log（不经过 journald）
+  run                   前台运行，便于调试（需先 stop）
+  install               生成/覆盖 systemd 单元并 enable --now
+  uninstall             停止、禁用并删除 systemd 单元
+  help                  显示本帮助
+
+环境变量:
+  MCP_SERVICE_NAME      服务名，默认 mcp-endpoint-server
+  MCP_UNIT_FILE         systemd 单元路径（默认 /etc/systemd/system/<服务名>.service）
+
+示例:
+  $SELF start
+  $SELF status
+  $SELF logs -f
+  $SELF logs -n 100 --file
+  $SELF health
+EOF
+}
+
+main() {
+    (( $# >= 1 )) || { usage; exit 1; }
+    local cmd="$1"
+    shift
+    case "$cmd" in
+        start) cmd_start ;;
+        stop) cmd_stop ;;
+        restart) cmd_restart ;;
+        status) cmd_status ;;
+        health) cmd_health ;;
+        logs) cmd_logs "$@" ;;
+        run) cmd_run ;;
+        install) cmd_install ;;
+        uninstall) cmd_uninstall ;;
+        help|-h|--help) usage ;;
+        *) usage; die "未知命令: $cmd" ;;
+    esac
+}
+
+main "$@"

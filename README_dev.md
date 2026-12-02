@@ -32,6 +32,22 @@ pip install -r requirements.txt
 python main.py
 ```
 
+## 服务管理
+
+生产环境由 systemd 托管（单元名 `mcp-endpoint-server`），统一用 `scripts/mcpctl` 操作：
+
+```bash
+./scripts/mcpctl help                 # 全部命令
+./scripts/mcpctl start|stop|restart   # 启停
+./scripts/mcpctl status               # 状态、开机自启、unit 路径
+./scripts/mcpctl logs -f              # 跟随日志（自动脱敏 token）
+./scripts/mcpctl logs -n 100 --file   # 直接读 logs/mcp_server.log
+./scripts/mcpctl health               # 调本地健康检查
+./scripts/mcpctl install|uninstall    # 安装/卸载 systemd 单元
+```
+
+需要提权时脚本自动调用 `sudo`；服务名和 unit 路径可分别用 `MCP_SERVICE_NAME`、`MCP_UNIT_FILE` 覆盖。
+
 ### 测试数据
 ```json
 {"id":0,"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{"sampling":{},"roots":{"listChanged":false}},"clientInfo":{"name":"xz-mcp-broker","version":"0.0.1"}}}
