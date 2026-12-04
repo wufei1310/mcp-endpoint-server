@@ -27,3 +27,7 @@
 ## 技术细节
 [技术细节](./README_dev.md)
 
+## 接入与隔离模型
+[agentId 路由与智能体隔离](./docs/routing-and-isolation.md)
+
+
